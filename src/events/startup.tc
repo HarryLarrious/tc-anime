@@ -3,7 +3,7 @@
 // parts onto the rig's cubes, resourcepack/). Built with tools/build_pack.py.
 
 gameevent startup {
-    global "packUrl" = "https://raw.githubusercontent.com/HarryLarrious/tc-anime/COMMIT/resourcepack.zip";
+    global "packUrl" = "https://raw.githubusercontent.com/HarryLarrious/tc-anime/3196ede/resourcepack.zip";
 }
 
 playerevent join {

@@ -1,0 +1,407 @@
+// The show player: plays the shows in shows/*.json (generated into
+// src/generated/shows.tc) on this plot. A show is a scene (tc-builder build
+// strings placed with the mcbuild loader), characters (dungeon quest rigs
+// with skins, each playing an animation), a camera rail of shots (the camera
+// glides between them with each shot's easing), and events (subtitles above
+// a character's head, or sound cues).
+//
+//   @show <name>   play a show      @show stop   stop it
+//   @show list     list the shows
+//
+// The rigs and the camera are spawned fresh for every show and removed when
+// it ends or is stopped; the scene stays until the next show replaces it.
+// The show runs in its own process (showPlay), so the player stays free.
+//
+// DiamondFire lists start at 1: every index below is 1-based.
+
+declare global "showId": num;
+declare global "showRigs": list;            // one list of six display UUIDs per character
+declare global "showClips": list[str];      // per character: its animation
+declare global "showStarts": list[num];     // per character: the tick it starts
+declare global "showDurs": list[num];       // per character: ticks it plays (0: until the end)
+declare global "showShots": list[loc];
+declare global "showLooks": list[loc];
+declare global "showEases": list[str];
+declare global "showDirs": list[str];
+declare global "showShotAt": list[num];
+declare global "showEvents": list;
+declare global "showName": str;
+declare global "showLen": num;
+
+/** Spawn a dungeon quest rig at `at` wearing `skin` (a player name or
+    UUID), the way src/rig/rig.tc's spawnRig does: six item displays, each a
+    player head with the skin, pushed down 1024 * k so the pack's shader
+    finds the part. Returns the display UUIDs, head first. */
+function showSpawnRig(at: loc, skin: str): list[str] {
+    line scales: list[vec] = [
+        vec(1, 1, 1),          // head 8x8x8
+        vec(1, 1.5, 0.5),      // torso 8x12x4
+        vec(0.5, 1.5, 0.5),    // arms 4x12x4
+        vec(0.5, 1.5, 0.5),
+        vec(0.5, 1.5, 0.5),    // legs 4x12x4
+        vec(0.5, 1.5, 0.5),
+    ];
+    line pivots: list[vec] = [
+        vec(0, 1.5, 0),        // head: neck
+        vec(0, 1.5, 0),        // torso: neck
+        vec(0.375, 1.5, 0),    // right arm: shoulder
+        vec(-0.375, 1.5, 0),   // left arm: shoulder
+        vec(0.125, 0.75, 0),   // right leg: hip
+        vec(-0.125, 0.75, 0),  // left leg: hip
+    ];
+    line head: item = item("player_head").setHeadTexture(skin);
+    line uuids: list[str] = [];
+    repeat (line i to 6) {
+        line k = i - 1;
+        line it: item = head.setModel("dq:rig_limb");
+        if (k == 0) {
+            it = head.setModel("dq:rig_head");
+        }
+        line spot: loc = at;
+        spot.yaw = 0;
+        game.spawnItemDisplay(spot, it);
+        line p = pivots[k] as vec;
+        lastEntity.setDisplayTranslation(p.x, p.y - 1024 * k, p.z);
+        lastEntity.setDisplayScale(scales[k] as vec);
+        lastEntity.setDisplayTeleportDuration(1);
+        uuids.append(lastEntity.uuid);
+    }
+    return uuids;
+}
+
+/** Remove the displays of a rig. */
+function showRemoveRig(rig: list[str]) {
+    if (rig.len() == 0) {
+        return;
+    }
+    select entitiesByUUID(rig);
+    selectedEntity.remove();
+    select reset;
+}
+
+/** Turn a rig to face `yaw` degrees (the display yaw: the rig faces away
+    from it, so body yaw + 180 goes in; see rig.tc). */
+function showFace(rig: list[str], yaw: num) {
+    if (rig.len() != 6) {
+        return;
+    }
+    select entitiesByUUID(rig);
+    selectedEntity.setRotation(0, wrap180(yaw + 180));
+    select reset;
+}
+
+/** Angle in degrees -> -180..180, the range the rotation action takes. */
+function wrap180(a: num): num {
+    return ((a % 360) + 540) % 360 - 180;
+}
+
+/** A subtitle above a character's head: a text display that glides up and
+    fades, then goes away (src/enemies/enemies.tc damageNumber's shape). */
+process showSubtitle(at: loc, say: str) {
+    line shown: txt = txt.parseExpression("<yellow>" + say + "<reset>", allowed="Full");
+    game.spawnTextDisplay(at + vec(0, 0.9, 0), shown);
+    lastEntity.setDisplayBillboard(type="Center");
+    lastEntity.setTextDisplayBackground("#000000", 0);
+    lastEntity.setTextDisplaySeeThrough(seeThrough="Enable");
+    lastEntity.setDisplayScale(vec(0.7, 0.7, 0.7));
+    line uuid: str = lastEntity.uuid;
+    wait(2);      // the client must have it before it can glide
+    select entitiesByUUID(uuid);
+    selectedEntity.setDisplayInterpolation(14, 0);
+    selectedEntity.setDisplayTranslation(0, 0.9, 0);
+    select reset;
+    wait(14);
+    select entitiesByUUID(uuid);
+    selectedEntity.remove();
+    select reset;
+}
+
+/** Ease a number from 0 to 1 over the shot's easing (the editor's names;
+    anime.py EASE_IN). `dir` is In, Out or InOut. */
+function showEase(name: str, dir: str, u: num): num {
+    line f = showEaseIn(name, u);
+    if (dir == "In") {
+        return f;
+    }
+    if (dir == "Out") {
+        return 1 - showEaseIn(name, 1 - u);
+    }
+    if (u < 0.5) {
+        return showEaseIn(name, u * 2) / 2;
+    }
+    return 1 - showEaseIn(name, (1 - u) * 2) / 2;
+}
+
+/** The ease-in shape alone (what showEase's f is). */
+function showEaseIn(name: str, u: num): num {
+    if (name == "Sine") {
+        return 1 - num.cos(u * 90);
+    }
+    if (name == "Quad") {
+        return u * u;
+    }
+    if (name == "Cubic") {
+        return u * u * u;
+    }
+    if (name == "Quart") {
+        return u * u * u * u;
+    }
+    if (name == "Quint") {
+        return u * u * u * u * u;
+    }
+    if (name == "Expo") {
+        if (u == 0) {
+            return 0;
+        }
+        return num.exponent(2, 10 * u - 10);
+    }
+    if (name == "Circ") {
+        return 1 - num.root(num.max(0, 1 - u * u));
+    }
+    if (name == "Back") {
+        return 2.70158 * u * u * u - 1.70158 * u * u;
+    }
+    if (name == "Elastic") {
+        if (u == 0 || u == 1) {
+            return u;
+        }
+        return -num.exponent(2, 10 * u - 10) * num.sin((u * 10 - 10.75) * 120);
+    }
+    if (name == "Bounce") {
+        return 1 - showBounceOut(1 - u);
+    }
+    return u;
+}
+
+function showBounceOut(t: num): num {
+    line n: num = 7.5625;
+    line d: num = 2.75;
+    if (t < 1 / d) {
+        return n * t * t;
+    }
+    if (t < 2 / d) {
+        t -= 1.5 / d;
+        return n * t * t + 0.75;
+    }
+    if (t < 2.5 / d) {
+        t -= 2.25 / d;
+        return n * t * t + 0.9375;
+    }
+    t -= 2.625 / d;
+    return n * t * t + 0.984375;
+}
+
+/** The camera position of a show at tick `t`: the shot it is on, gliding to
+    the next with the shot's easing. */
+function showCameraAt(t: num): loc {
+    line n = global "showShots".len();
+    if (n == 0) {
+        return default.location;
+    }
+    line i = 1;
+    while (i + 1 <= n && (global "showShotAt"[i + 1] as num) <= t) {
+        i += 1;
+    }
+    line eye = global "showShots"[i] as loc;
+    line look = global "showLooks"[i] as loc;
+    if (i + 1 > n) {
+        return loc(eye.x, eye.y, eye.z);
+    }
+    line t0 = global "showShotAt"[i] as num;
+    line t1 = global "showShotAt"[i + 1] as num;
+    line u: num = 1;
+    if (t1 > t0) {
+        u = num.clamp((t - t0) / (t1 - t0), 0, 1);
+    }
+    line e = showEase(global "showEases"[i] as str, global "showDirs"[i] as str, u);
+    line nEye = global "showShots"[i + 1] as loc;
+    line nLook = global "showLooks"[i + 1] as loc;
+    return loc(eye.x + (nEye.x - eye.x) * e,
+               eye.y + (nEye.y - eye.y) * e,
+               eye.z + (nEye.z - eye.z) * e,
+               0, showLookYaw(eye, nEye, look, nLook, e));
+}
+
+/** The yaw the camera looks with while gliding from one shot to the next. */
+function showLookYaw(eye: loc, nEye: loc, look: loc, nLook: loc, e: num): num {
+    line y0 = showYawTo(eye, look);
+    line y1 = showYawTo(nEye, nLook);
+    return y0 + wrap180(y1 - y0) * e;
+}
+
+/** Yaw (degrees) looking from `at` towards `towards`. */
+function showYawTo(at: loc, towards: loc): num {
+    return num.atan2(-(towards.x - at.x), towards.z - at.z);
+}
+
+/** Move the player's camera to `at`, looking along `yaw` degrees. */
+function showSetCamera(at: loc, yaw: num) {
+    default.teleport(loc(at.x, at.y, at.z, 0, yaw));
+}
+
+/** One tick of a show: move the camera, run the characters' animations and
+    fire the events that fall due. */
+function showTick(t: num) {
+    // the camera
+    line cam = showCameraAt(t);
+    showSetCamera(cam, cam.yaw);
+    // the characters
+    repeat (line i to global "showClips".len()) {
+        line clip = global "showClips"[i] as str;
+        if (clip == "") {
+            continue;
+        }
+        line at = global "showStarts"[i] as num;
+        line dur = global "showDurs"[i] as num;
+        if (t < at || (dur > 0 && t >= at + dur)) {
+            continue;
+        }
+        line rig = global "showRigs"[i] as list[str];
+        if (rig.len() != 6) {
+            continue;
+        }
+        line frames = clipFrames(clip);
+        if (frames.len() < 2) {
+            continue;
+        }
+        line meta: list = (frames[1] as str).split(",");
+        line step = num.parse(meta[1] as str);
+        line loop = num.parse(meta[2] as str);
+        line off = t - at;
+        line f: num = 0;
+        if (loop == 1) {
+            f = 1 + off % (frames.len() - 1);
+        } else {
+            f = num.min(1 + off / step, frames.len() - 1);
+        }
+        applyShowFrame(rig, frames[f as num] as str, step);
+    }
+    // the events
+    repeat (line i to global "showEvents".len()) {
+        line ev: list = global "showEvents"[i] as list;
+        line et = num.parse(ev[1] as str);
+        if (et != t) {
+            continue;
+        }
+        line say = ev[2] as str;
+        if (say != "") {
+            line at = ev[3] as loc;
+            start showSubtitle(at, say);
+        }
+        line sound = ev[4] as str;
+        if (sound != "") {
+            default.playSound(snd(sound, 1, 1));
+        }
+    }
+}
+
+/** Set a rig's parts from one frame string, gliding over `ticks` ticks
+    (the dungeon quest rig's format: "k,tx,ty,tz,ax,ay,az,angle;k,..."). */
+function applyShowFrame(rig: list[str], frame: str, ticks: num) {
+    if (frame == "") {
+        return;
+    }
+    for (line part of frame.split(";")) {
+        line v: list = (part as str).split(",");
+        line k = num.parse(v[1] as str);
+        if (k >= 6) {
+            continue;   // the weapon display: the show's rigs don't carry one yet
+        }
+        line t = vec(num.parse(v[2] as str), num.parse(v[3] as str), num.parse(v[4] as str));
+        line axis = vec(num.parse(v[5] as str), num.parse(v[6] as str), num.parse(v[7] as str));
+        line angle = num.parse(v[8] as str);
+        select entitiesByUUID(rig[k + 1]);
+        selectedEntity.setDisplayInterpolation(ticks, 0);
+        selectedEntity.setDisplayTranslation(t.x, t.y, t.z);
+        if (num.abs(angle) < 1) {
+            selectedEntity.setDisplayRotationFromEulerAngles(0, 0, 0);
+        } else {
+            selectedEntity.setDisplayRotationFromAxisAngle(axis, angle);
+        }
+        select reset;
+    }
+}
+
+/** Run a show: `name` for `length` ticks. */
+function showPlay(name: str, length: num) {
+    global "showId" += 1;
+    line id = global "showId";
+    global "showName" = name;
+    global "showLen" = length;
+    line t: num = 0;
+    repeat {
+        if (global "showId" != id) {
+            return;
+        }
+        showTick(t);
+        t += 1;
+        if (t > length) {
+            break;
+        }
+        wait(1);
+    }
+    if (global "showId" == id) {
+        showStop();
+    }
+}
+
+/** Stop the show: remove the rigs and let the player move again. */
+function showStop() {
+    global "showId" += 1;
+    for (line rig of global "showRigs") {
+        showRemoveRig(rig as list[str]);
+    }
+    global "showRigs" = [];
+    global "showClips" = [];
+    global "showStarts" = [];
+    global "showDurs" = [];
+    global "showShots" = [];
+    global "showLooks" = [];
+    global "showEases" = [];
+    global "showDirs" = [];
+    global "showShotAt" = [];
+    global "showEvents" = [];
+    global "showName" = "";
+    default.sendMessage(s"<gray>show stopped</gray>");
+}
+
+/** Body of @show <name> | stop | list. */
+function showCommand() {
+    line args: list = event.commandArguments;
+    line sub: str = "";
+    if (args.len() > 0) {
+        sub = (args[args.len()] as str).setCase(case="lowercase");
+    }
+    if (sub == "stop") {
+        showStop();
+        return;
+    }
+    if (sub == "" || sub == "list") {
+        line names = showNames();
+        line joined: str = "";
+        for (line n of names) {
+            if (joined != "") {
+                joined = joined + ", ";
+            }
+            joined = joined + (n as str);
+        }
+        default.sendMessage(s"<aqua>shows:</aqua> <gray>%var(joined)</gray>");
+        return;
+    }
+    line found = 0;
+    for (line n of showNames()) {
+        if ((n as str) == sub) {
+            found = 1;
+            break;
+        }
+    }
+    if (found == 0) {
+        default.sendMessage(s"<red>no show</red> <gray>%var(sub)</gray>");
+        return;
+    }
+    default.sendMessage(s"<green>playing %var(sub)</green>");
+    showRunShows(sub);
+}
+
+/** The generated switch (src/generated/shows.tc): runs the show called
+    `name`. */

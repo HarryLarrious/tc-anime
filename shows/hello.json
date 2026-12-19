@@ -1,0 +1,15 @@
+{
+ "name": "hello",
+ "length": 200,
+ "scene": null,
+ "characters": [
+  {"name": "hero", "skin": "Steve", "pos": [0, 0, 0], "yaw": 0, "anim": "wave", "at": 0, "dur": 0}
+ ],
+ "shots": [
+  {"t": 0, "eye": [0, 3, 8], "look": [0, 1.5, 0], "ease": "Sine", "dir": "InOut"}
+ ],
+ "events": [
+  {"t": 10, "say": "Well met, traveller.", "at": [0, 2.2, 0]},
+  {"t": 60, "say": "Mind the step.", "at": [0, 2.2, 0], "sound": "Pling"}
+ ]
+}

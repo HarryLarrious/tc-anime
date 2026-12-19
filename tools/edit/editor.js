@@ -1,31 +1,8 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
-
-// ---------------------------------------------------------------- rig ----
-// The rig, as in tc-dungeon_quest: feet at the origin, face towards -z,
-// right side +x, y up, 1 unit = 1 block. Joints follow R6: the torso (root
-// joint at its centre) carries the head (neck), arms (shoulders) and legs
-// (hips). Joint rest positions are relative to the torso joint.
-const PARTS = [
-  { id: "head",     name: "Head",      idx: 0 },
-  { id: "torso",    name: "Torso",     idx: 1 },
-  { id: "rightArm", name: "Right Arm", idx: 2 },
-  { id: "leftArm",  name: "Left Arm",  idx: 3 },
-  { id: "rightLeg", name: "Right Leg", idx: 4 },
-  { id: "leftLeg",  name: "Left Leg",  idx: 5 },
-  { id: "sword",    name: "Weapon (wrist)", idx: 6 },
-];
-const DEF = {
-  torso:    { rest: [0, 1.125, 0],     size: [8, 12, 4], centre: [0, 0, 0] },
-  head:     { rest: [0, 0.375, 0],     size: [8, 8, 8],  centre: [0, 0.25, 0] },
-  rightArm: { rest: [0.375, 0.375, 0], size: [4, 12, 4], centre: [0, -0.375, 0] },
-  leftArm:  { rest: [-0.375, 0.375, 0],size: [4, 12, 4], centre: [0, -0.375, 0] },
-  rightLeg: { rest: [0.125, -0.375, 0],size: [4, 12, 4], centre: [0, -0.375, 0] },
-  leftLeg:  { rest: [-0.125, -0.375, 0],size:[4, 12, 4], centre: [0, -0.375, 0] },
-  sword:    { rest: [0, -0.65, 0] },
-};
-const D2R = Math.PI / 180;
+import { PARTS, DEF, D2R, sample as sampleKeys, fillEases, makeSkin, drawSkin, makeRig, poseRig, fitView, fitCanvas } from "./rig.js";
+import { makeBar, game } from "./bar.js";
 
 const view = document.getElementById("view");
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -54,88 +31,21 @@ scene.add(fineGrid);
   scene.add(m);
 }
 
-// ---------------------------------------------------------------- skin ----
-const skinCanvas = document.createElement("canvas");
-skinCanvas.width = skinCanvas.height = 64;
-const skinTex = new THREE.CanvasTexture(skinCanvas);
-skinTex.magFilter = THREE.NearestFilter;
-skinTex.minFilter = THREE.NearestFilter;
-skinTex.colorSpace = THREE.SRGBColorSpace;
-
-function defaultSkin() {
-  const g = skinCanvas.getContext("2d");
-  g.clearRect(0, 0, 64, 64);
-  const box = (u, v, w, h, d, col) => {
-    g.fillStyle = col;
-    g.fillRect(u + d, v, w * 2, d);
-    g.fillRect(u, v + d, 2 * d + 2 * w, h);
-  };
-  box(0, 0, 8, 8, 8, "#c99a74");
-  g.fillStyle = "#2b2b33"; g.fillRect(10, 11, 1, 1); g.fillRect(13, 11, 1, 1);
-  g.fillStyle = "#8a5a44"; g.fillRect(10, 14, 4, 1);
-  g.fillStyle = "#5b3a26"; g.fillRect(8, 0, 8, 8); g.fillRect(8, 8, 8, 2);
-  g.fillRect(0, 8, 8, 2); g.fillRect(16, 8, 16, 2);
-  box(16, 16, 8, 12, 4, "#3f7fae");
-  box(40, 16, 4, 12, 4, "#5a9bc9");
-  box(32, 48, 4, 12, 4, "#4d8bb7");
-  box(0, 16, 4, 12, 4, "#3b4a6b");
-  box(16, 48, 4, 12, 4, "#33415f");
-  skinTex.needsUpdate = true;
-}
-
+// ----------------------------------------------------------------- rig ----
+const skinTex = makeSkin();
 function loadSkin(url) {
   const img = new Image();
-  img.onload = () => {
-    const g = skinCanvas.getContext("2d");
-    g.clearRect(0, 0, 64, 64);
-    g.drawImage(img, 0, 0, 64, 64);
-    skinTex.needsUpdate = true;
-  };
-  img.src = url;
+  img.onload = () => drawSkin(skinTex, img);
+  img.src = url;        // (none saved yet: the plain one stays)
 }
-defaultSkin();
-
-// ---------------------------------------------------------------- joints ----
-const rig = new THREE.Group();
+loadSkin("skin.png?" + Date.now());
+const { group: rig, joints, meshes } = makeRig(skinTex);
 scene.add(rig);
-const joints = {}, meshes = [];
-for (const p of PARTS) {
-  const j = new THREE.Group();
-  j.name = p.id;
-  const d = DEF[p.id];
-  if (d.size) {
-    const geo = new THREE.BoxGeometry(d.size[0] / 16, d.size[1] / 16, d.size[2] / 16);
-    const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: skinTex, roughness: 0.9 });
-    const m = new THREE.Mesh(geo, mat);
-    m.position.set(d.centre[0] / 16, d.centre[1] / 16, d.centre[2] / 16);
-    m.userData.part = p.id;
-    j.add(m);
-    meshes.push(m);
-  }
-  joints[p.id] = j;
-}
-rig.add(joints.torso);
-for (const id of ["head", "rightArm", "leftArm", "rightLeg", "leftLeg"]) joints.torso.add(joints[id]);
-
-// the weapon: a simple blade in the right fist
-{
-  const j = new THREE.Group();
-  const blade = new THREE.Mesh(
-    new THREE.BoxGeometry(0.12, 1.6, 0.05),
-    new THREE.MeshStandardMaterial({ color: 0xcfd6de, roughness: 0.4, metalness: 0.6 }));
-  blade.position.y = 0.8;
-  const grip = new THREE.Mesh(
-    new THREE.BoxGeometry(0.09, 0.4, 0.09),
-    new THREE.MeshStandardMaterial({ color: 0x5b3a26, roughness: 0.9 }));
-  j.add(blade, grip);
-  j.visible = false;
-  joints.sword.add(j);
-}
 
 // ---------------------------------------------------------------- anim ----
 let anim = { name: "new", length: 20, step: 2, loop: 0, tracks: {} };
 let selected = [];
-let mode = "rot";
+let mode = "rotate";
 let localSpace = false;
 let time = 0;
 let playing = false;
@@ -151,6 +61,7 @@ function toast(msg, ms = 4000) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => toastEl.style.display = "none", ms);
 }
+makeBar("/", toast);
 
 function pushHistory() {
   history.push(JSON.stringify(anim));
@@ -161,13 +72,13 @@ function undo() {
   if (!history.length) return;
   future.push(JSON.stringify(anim));
   anim = JSON.parse(history.pop());
-  syncAll();
+  changed();
 }
 function redo() {
   if (!future.length) return;
   history.push(JSON.stringify(anim));
   anim = JSON.parse(future.pop());
-  syncAll();
+  changed();
 }
 
 function track(id) {
@@ -176,62 +87,11 @@ function track(id) {
 }
 
 /** The pose of a part at tick t: {pos, rot}, eased between keys. */
-function sample(id, t) {
-  const keys = anim.tracks[id];
-  if (!keys || !keys.length) return { pos: [0, 0, 0], rot: [0, 0, 0] };
-  if (t <= keys[0].t) return { pos: keys[0].pos || [0, 0, 0], rot: keys[0].rot || [0, 0, 0] };
-  if (t >= keys[keys.length - 1].t) {
-    const k = keys[keys.length - 1];
-    return { pos: k.pos || [0, 0, 0], rot: k.rot || [0, 0, 0] };
-  }
-  let i = 0;
-  while (keys[i + 1].t <= t) i++;
-  const a = keys[i], b = keys[i + 1];
-  const u = ease(a, b, (t - a.t) / (b.t - a.t));
-  const mix = (x, y) => x.map((v, n) => v + (y[n] - v) * u);
-  const pa = a.pos || b.pos || [0, 0, 0], pb = b.pos || a.pos || [0, 0, 0];
-  const ra = a.rot || b.rot || [0, 0, 0], rb = b.rot || a.rot || [0, 0, 0];
-  return { pos: mix(pa, pb), rot: mix(ra, rb) };
-}
-
-const EASE = {
-  Linear: t => t,
-  Sine: t => 1 - Math.cos(t * Math.PI / 2),
-  Quad: t => t * t,
-  Cubic: t => t ** 3,
-  Quart: t => t ** 4,
-  Quint: t => t ** 5,
-  Expo: t => t === 0 ? 0 : 2 ** (10 * t - 10),
-  Circ: t => 1 - Math.sqrt(Math.max(0, 1 - t * t)),
-  Back: t => 2.70158 * t ** 3 - 1.70158 * t * t,
-  Elastic: t => t === 0 || t === 1 ? t : -(2 ** (10 * t - 10)) * Math.sin((t * 10 - 10.75) * (2 * Math.PI / 3)),
-  Bounce: t => 1 - bounceOut(1 - t),
-};
-function bounceOut(t) {
-  const n = 7.5625, d = 2.75;
-  if (t < 1 / d) return n * t * t;
-  if (t < 2 / d) { t -= 1.5 / d; return n * t * t + 0.75; }
-  if (t < 2.5 / d) { t -= 2.25 / d; return n * t * t + 0.9375; }
-  t -= 2.625 / d;
-  return n * t * t + 0.984375;
-}
-function ease(a, b, u) {
-  const f = EASE[a.ease] || EASE.Linear;
-  if (a.ease === "Linear" || a.dir === "In") return f(u);
-  if (a.dir === "Out") return 1 - f(1 - u);
-  return u < 0.5 ? f(u * 2) / 2 : 1 - f((1 - u) * 2) / 2;
-}
+function sample(id, t) { return sampleKeys(anim.tracks[id], t); }
 
 /** Put the rig in the pose of tick t. */
 function applyPose(t) {
-  for (const p of PARTS) {
-    const j = joints[p.id];
-    const s = sample(p.id, t);
-    const d = DEF[p.id];
-    j.rotation.set(s.rot[0] * D2R, s.rot[1] * D2R, s.rot[2] * D2R, "XYZ");
-    j.position.set(d.rest[0] + s.pos[0], d.rest[1] + s.pos[1], d.rest[2] + s.pos[2]);
-  }
-  joints.sword.visible = anim.tracks.sword && anim.tracks.sword.length > 0;
+  poseRig(joints, anim.tracks, t);
   rig.updateMatrixWorld(true);
 }
 
@@ -239,55 +99,61 @@ function syncAll() {
   $("animName").value = anim.name;
   $("length").value = anim.length;
   $("loop").checked = !!anim.loop;
-  $("step").value = String(anim.step);
+  $("step").value = String(anim.step || 2);
+  time = Math.min(Math.round(time), anim.length);
+  applyPose(time);
   drawTimeline();
   updateSide();
   refreshDrives();
 }
+/** After an edit: everything shows it, and it wants saving. */
+function changed() {
+  syncAll();
+  markDirty();
+}
 
 // ---------------------------------------------------------------- gizmo ----
 const gizmo = new TransformControls(camera, renderer.domElement);
-gizmo.addEventListener("dragging-changed", e => orbit.enabled = !e.value);
+gizmo.setMode(mode);
+gizmo.addEventListener("dragging-changed", e => {
+  orbit.enabled = !e.value;
+  if (e.value) {
+    if (playing) togglePlay();
+    pushHistory();
+  }
+});
 gizmo.addEventListener("objectChange", () => {
   if (!selected.length) return;
-  const id = selected[0];
-  const j = joints[id];
-  const s = sample(id, time);
-  if (mode === "rot") {
-    const e = new THREE.Euler().setFromQuaternion(j.quaternion, "XYZ");
-    s.rot = [e.x / D2R, e.y / D2R, e.z / D2R];
-  } else {
-    const d = DEF[id];
-    s.pos = [j.position.x - d.rest[0], j.position.y - d.rest[1], j.position.z - d.rest[2]];
-  }
+  const id = selected[0], j = joints[id], s = sample(id, time);
+  if (mode === "rotate") s.rot = [j.rotation.x / D2R, j.rotation.y / D2R, j.rotation.z / D2R];
+  else s.pos = j.position.toArray().map((v, n) => v - DEF[id].rest[n]);
   setKey(id, time, s);
   updateSide();
+  refreshDrives();
   drawTimeline();
   markDirty();
 });
-scene.add(gizmo);
+scene.add(gizmo.getHelper());
 
 function selectPart(id, additive) {
-  if (!additive) {
-    selected = [id];
-    gizmo.attach(joints[id]);
-    gizmo.setMode(mode);
-    gizmo.setSpace(localSpace ? "local" : "world");
-  } else {
-    const i = selected.indexOf(id);
-    if (i >= 0) selected.splice(i, 1);
-    else selected.push(id);
-    if (selected.length) gizmo.attach(joints[selected[0]]);
-    else gizmo.detach();
+  if (!additive) selected = [id];
+  else if (selected.includes(id)) selected = selected.filter(p => p !== id);
+  else selected.push(id);
+  if (selected.length) gizmo.attach(joints[selected[0]]);
+  else gizmo.detach();
+  for (const m of meshes) {
+    const i = selected.indexOf(m.userData.part);
+    m.material.emissive.set(i === 0 ? 0x5a3c08 : i > 0 ? 0x12306a : 0);
   }
   updateSide();
+  drawTimeline();
 }
 
 // raycast picking
 const ray = new THREE.Raycaster();
 const mouse = new THREE.Vector2();
 renderer.domElement.addEventListener("pointerdown", e => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || gizmo.axis) return;      // on the gizmo: not a click on the part behind it
   const r = renderer.domElement.getBoundingClientRect();
   mouse.x = ((e.clientX - r.left) / r.width) * 2 - 1;
   mouse.y = -((e.clientY - r.top) / r.height) * 2 + 1;
@@ -300,7 +166,9 @@ renderer.domElement.addEventListener("pointerdown", e => {
 function setKey(id, t, pose) {
   const keys = track(id);
   const i = keys.findIndex(k => k.t === t);
-  const k = i >= 0 ? keys[i] : { t };
+  // a new key goes on with the easing of the one before it
+  const before = keys.filter(k => k.t < t).pop() || {};
+  const k = i >= 0 ? keys[i] : { t, ease: before.ease || "Sine", dir: before.dir || "InOut" };
   if (pose.pos) k.pos = pose.pos.map(v => +v.toFixed(4));
   if (pose.rot) k.rot = pose.rot.map(v => +v.toFixed(4));
   if (i < 0) keys.push(k);
@@ -316,13 +184,8 @@ function deleteKeyAt(id, t) {
 
 function keyAll() {
   pushHistory();
-  for (const p of PARTS) {
-    if (p.id === "sword" && !anim.tracks.sword) continue;
-    const s = sample(p.id, time);
-    setKey(p.id, time, s);
-  }
-  drawTimeline();
-  markDirty();
+  for (const p of PARTS) setKey(p.id, time, sample(p.id, time));
+  changed();
 }
 
 // ---------------------------------------------------------------- side ----
@@ -337,8 +200,11 @@ function updateSide() {
   $("px").value = s.pos[0].toFixed(4);
   $("py").value = s.pos[1].toFixed(4);
   $("pz").value = s.pos[2].toFixed(4);
-  const keys = track(id);
-  $("groupNote").textContent = keys.length ? `${keys.length} key(s)` : "no keys yet";
+  const keys = anim.tracks[id] || [], key = keys.find(k => k.t === time);
+  $("groupNote").textContent = keys.length ? `${keys.length} key(s)${key ? ", one at the playhead" : ""}` : "no keys yet";
+  $("ease").disabled = $("dir").disabled = !key;
+  $("ease").value = key?.ease || "Linear";
+  $("dir").value = key?.dir || "InOut";
 }
 for (const [el, idx] of [["rx", 0], ["ry", 1], ["rz", 2]]) {
   $(el).addEventListener("change", () => {
@@ -348,7 +214,7 @@ for (const [el, idx] of [["rx", 0], ["ry", 1], ["rz", 2]]) {
     const s = sample(id, time);
     s.rot[idx] = +$(el).value;
     setKey(id, time, s);
-    updateSide(); drawTimeline(); markDirty();
+    changed();
   });
 }
 for (const [el, idx] of [["px", 0], ["py", 1], ["pz", 2]]) {
@@ -359,16 +225,16 @@ for (const [el, idx] of [["px", 0], ["py", 1], ["pz", 2]]) {
     const s = sample(id, time);
     s.pos[idx] = +$(el).value;
     setKey(id, time, s);
-    updateSide(); drawTimeline(); markDirty();
+    changed();
   });
 }
 
-$("modeRot").onclick = () => setMode("rot");
-$("modeMove").onclick = () => setMode("move");
+$("modeRot").onclick = () => setMode("rotate");
+$("modeMove").onclick = () => setMode("translate");
 function setMode(m) {
   mode = m;
-  $("modeRot").classList.toggle("on", m === "rot");
-  $("modeMove").classList.toggle("on", m === "move");
+  $("modeRot").classList.toggle("on", m === "rotate");
+  $("modeMove").classList.toggle("on", m === "translate");
   gizmo.setMode(m);
 }
 $("space").onclick = () => {
@@ -384,41 +250,34 @@ $("btnKey").onclick = () => {
     const s = sample(id, time);
     setKey(id, time, s);
   }
-  drawTimeline(); updateSide(); markDirty();
+  changed();
 };
 $("btnDelKey").onclick = () => {
   if (!selected.length) return;
   pushHistory();
   for (const id of selected) deleteKeyAt(id, time);
-  drawTimeline(); updateSide(); markDirty();
+  changed();
 };
 $("btnKeyAll").onclick = keyAll;
 $("btnReset").onclick = () => {
   if (!selected.length) return;
   pushHistory();
   for (const id of selected) setKey(id, time, { pos: [0, 0, 0], rot: [0, 0, 0] });
-  drawTimeline(); updateSide(); markDirty();
+  changed();
 };
 
-// easing selects
-const easeSel = $("ease");
-for (const k of Object.keys(EASE)) easeSel.add(new Option(k, k));
-easeSel.onchange = () => {
-  if (!selected.length) return;
-  const id = selected[0];
-  for (const k of track(id)) {
-    if (k.t === time) k.ease = easeSel.value;
-  }
-  drawTimeline(); markDirty();
-};
-$("dir").onchange = () => {
-  if (!selected.length) return;
-  const id = selected[0];
-  for (const k of track(id)) {
-    if (k.t === time) k.dir = $("dir").value;
-  }
-  drawTimeline(); markDirty();
-};
+// easing selects: for the key at the playhead of every selected part
+fillEases($("ease"));
+for (const field of ["ease", "dir"]) {
+  $(field).onchange = () => {
+    pushHistory();
+    for (const id of selected) {
+      const k = (anim.tracks[id] || []).find(k => k.t === time);
+      if (k) k[field] = $(field).value;
+    }
+    changed();
+  };
+}
 
 // drives: which parts the clip moves
 const drivesEl = $("drives");
@@ -428,13 +287,13 @@ for (const p of PARTS) {
   b.dataset.id = p.id;
   b.onclick = () => {
     const keys = anim.tracks[p.id];
+    pushHistory();
     if (keys && keys.length) {
       delete anim.tracks[p.id];
     } else {
       anim.tracks[p.id] = [{ t: 0, pos: [0, 0, 0], rot: [0, 0, 0], ease: "Sine", dir: "InOut" }];
     }
-    refreshDrives();
-    drawTimeline(); markDirty();
+    changed();
   };
   drivesEl.appendChild(b);
 }
@@ -443,26 +302,23 @@ function refreshDrives() {
     const has = anim.tracks[b.dataset.id] && anim.tracks[b.dataset.id].length;
     b.classList.toggle("on", !!has);
   }
-}// ---------------------------------------------------------------- timeline ----
+}
+
+// ---------------------------------------------------------------- timeline ----
 const timeEl = $("time");
 const tcanvas = document.createElement("canvas");
 timeEl.appendChild(tcanvas);
-const tctx = tcanvas.getContext("2d");
 const ROW_H = 22, HEAD_H = 18;
 let selectedKeys = [];
 
 function drawTimeline() {
   const w = timeEl.clientWidth, h = timeEl.clientHeight;
-  if (tcanvas.width !== w || tcanvas.height !== h) {
-    tcanvas.width = w;
-    tcanvas.height = h;
-  }
-  const c = tctx;
+  const c = fitCanvas(tcanvas, timeEl);
   c.clearRect(0, 0, w, h);
   const rows = PARTS.filter(p => anim.tracks[p.id] && anim.tracks[p.id].length);
   const rowH = Math.min(ROW_H, (h - HEAD_H - 6) / Math.max(1, rows.length));
   const maxT = Math.max(anim.length, time, 1);
-  const pad = 40;
+  const pad = 60;
   const t2x = t => pad + (t / maxT) * (w - pad - 10);
 
   // ruler
@@ -527,115 +383,111 @@ function drawTimeline() {
 }
 
 // timeline interaction
-let dragKey = null;
+let dragKey = null, scrubbing = false;
+/** The tick under the pointer. */
+function tickAt(e) {
+  const maxT = Math.max(anim.length, time, 1);
+  const x = e.clientX - tcanvas.getBoundingClientRect().left;
+  return Math.max(0, Math.round(((x - 60) / (tcanvas.clientWidth - 70)) * maxT));
+}
+function setTime(t) {
+  time = Math.max(0, Math.min(anim.length, t));
+  applyPose(time);
+  drawTimeline();
+  updateSide();
+}
 tcanvas.addEventListener("pointerdown", e => {
   const r = tcanvas.getBoundingClientRect();
   const x = e.clientX - r.left, y = e.clientY - r.top;
+  if (playing) togglePlay();
+  tcanvas.setPointerCapture(e.pointerId);
   const maxT = Math.max(anim.length, time, 1);
-  const pad = 40;
-  const t = Math.round(((x - pad) / (tcanvas.clientWidth - pad - 10)) * maxT);
-  if (y < HEAD_H) {
-    time = Math.max(0, Math.min(anim.length, t));
-    applyPose(time);
-    drawTimeline();
-    updateSide();
-    return;
-  }
   const rows = PARTS.filter(p => anim.tracks[p.id] && anim.tracks[p.id].length);
   const rowH = Math.min(ROW_H, (tcanvas.clientHeight - HEAD_H - 6) / Math.max(1, rows.length));
-  const ri = Math.floor((y - HEAD_H - 4) / rowH);
-  if (ri >= 0 && ri < rows.length) {
-    const p = rows[ri];
-    // hit a key?
-    const t2x = t2 => pad + (t2 / maxT) * (tcanvas.clientWidth - pad - 10);
-    for (const k of anim.tracks[p.id]) {
-      if (Math.abs(t2x(k.t) - x) < 6) {
-        dragKey = { id: p.id, t: k.t };
-        selectedKeys = [{ id: p.id, t: k.t }];
-        selectPart(p.id, e.shiftKey);
-        drawTimeline();
-        return;
-      }
+  const p = y >= HEAD_H ? rows[Math.floor((y - HEAD_H - 4) / rowH)] : null;
+  if (p) {
+    const t2x = t => 60 + (t / maxT) * (tcanvas.clientWidth - 70);
+    const k = anim.tracks[p.id].find(k => Math.abs(t2x(k.t) - x) < 6);
+    if (k) {
+      dragKey = { id: p.id, t: k.t, moved: false };
+      selectedKeys = [{ id: p.id, t: k.t }];
+      selectPart(p.id, e.shiftKey);
+      return;
     }
-    // empty: move the playhead
-    time = Math.max(0, Math.min(anim.length, t));
-    selectedKeys = [];
-    applyPose(time);
-    drawTimeline();
-    updateSide();
+    if (x < 60) { selectPart(p.id, e.shiftKey); return; }
   }
+  scrubbing = true;
+  selectedKeys = [];
+  setTime(tickAt(e));
 });
 tcanvas.addEventListener("pointermove", e => {
+  if (scrubbing) return setTime(tickAt(e));
   if (!dragKey) return;
-  const r = tcanvas.getBoundingClientRect();
-  const maxT = Math.max(anim.length, time, 1);
-  const pad = 40;
-  const t = Math.max(0, Math.round(((e.clientX - r.left - pad) / (tcanvas.clientWidth - pad - 10)) * maxT));
-  const keys = anim.tracks[dragKey.id];
+  const t = tickAt(e), keys = anim.tracks[dragKey.id];
   const k = keys.find(k => k.t === dragKey.t);
-  if (k) {
-    pushHistory();
-    k.t = t;
-    keys.sort((a, b) => a.t - b.t);
-    dragKey.t = t;
-    selectedKeys = [{ id: dragKey.id, t }];
-    drawTimeline();
-    markDirty();
-  }
+  if (!k || t === k.t || t > anim.length || keys.some(o => o.t === t)) return;
+  if (!dragKey.moved) { pushHistory(); dragKey.moved = true; }
+  k.t = dragKey.t = t;
+  keys.sort((a, b) => a.t - b.t);
+  selectedKeys = [{ id: dragKey.id, t }];
+  changed();
 });
-tcanvas.addEventListener("pointerup", () => dragKey = null);
+for (const ev of ["pointerup", "pointercancel"]) {
+  tcanvas.addEventListener(ev, e => {
+    if (dragKey && !dragKey.moved && ev === "pointerup") setTime(dragKey.t);   // a click on a key goes to it
+    dragKey = null;
+    scrubbing = false;
+  });
+}
 tcanvas.addEventListener("dblclick", e => {
   // double-click adds a key for the selected part at that tick
-  const r = tcanvas.getBoundingClientRect();
-  const maxT = Math.max(anim.length, time, 1);
-  const pad = 40;
-  const t = Math.max(0, Math.round(((e.clientX - r.left - pad) / (tcanvas.clientWidth - pad - 10)) * maxT));
+  const t = Math.min(tickAt(e), anim.length);
   if (!selected.length) return;
   pushHistory();
   for (const id of selected) {
     const s = sample(id, t);
     setKey(id, t, s);
   }
-  drawTimeline();
-  markDirty();
+  changed();
 });
 
 // ---------------------------------------------------------------- playback ----
-let lastTick = 0;
-function tick() {
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.25, (now - last) / 1000);
+  last = now;
   if (playing) {
-    time += 1;
-    if (time > anim.length) {
-      if (anim.loop) time = 0;
-      else { playing = false; $("btnPlay").textContent = "▶"; }
+    time += dt * 20;                     // 20 ticks a second
+    if (time >= anim.length) {
+      if (anim.loop) time %= anim.length;
+      else { time = anim.length; togglePlay(); }
     }
     applyPose(time);
     drawTimeline();
     updateSide();
   }
   renderer.render(scene, camera);
-  requestAnimationFrame(tick);
+  requestAnimationFrame(frame);
 }
-requestAnimationFrame(tick);
+requestAnimationFrame(frame);
 
-$("btnPlay").onclick = () => {
+function togglePlay() {
   playing = !playing;
+  if (playing && time >= anim.length) time = 0;
   $("btnPlay").textContent = playing ? "❚❚" : "▶";
-};
+  if (!playing) setTime(Math.round(time));
+}
+$("btnPlay").onclick = togglePlay;
 $("btnStop").onclick = () => {
-  time = 0;
-  playing = false;
-  $("btnPlay").textContent = "▶";
-  applyPose(time);
-  drawTimeline();
-  updateSide();
+  if (playing) togglePlay();
+  setTime(0);
 };
 
 // ---------------------------------------------------------------- fields ----
 $("length").addEventListener("change", () => {
-  anim.length = Math.max(1, Math.min(2000, +$("length").value || 1));
-  drawTimeline();
-  markDirty();
+  pushHistory();
+  anim.length = Math.max(1, Math.min(2000, Math.round(+$("length").value) || 1));
+  changed();
 });
 $("loop").addEventListener("change", () => {
   anim.loop = $("loop").checked ? 1 : 0;
@@ -653,14 +505,36 @@ $("animName").addEventListener("change", () => {
 $("skinFile").addEventListener("change", e => {
   const f = e.target.files[0];
   if (!f) return;
-  const url = URL.createObjectURL(f);
-  loadSkin(url);
-  toast("Skin loaded.");
+  loadSkin(URL.createObjectURL(f));
+  fetch("/api/skin", { method: "POST", body: f }).then(r => r.json())
+    .then(res => toast(res.ok ? "Skin loaded." : "Skin not kept: " + res.error))
+    .catch(() => toast("Skin not kept: the server is not reachable."));
 });
 
 // ---------------------------------------------------------------- save/load ----
 function markDirty() {
   dirty = true;
+  $("btnSave").classList.add("on");
+}
+function markSaved() {
+  dirty = false;
+  $("btnSave").classList.remove("on");
+}
+window.addEventListener("beforeunload", e => { if (dirty) e.preventDefault(); });
+const leaveOk = () => !dirty || confirm("This animation has changes that aren't saved. Leave it?");
+/** Show another animation. */
+function show(data) {
+  anim = { name: "new", length: 20, step: 2, loop: 0, ...data, tracks: data.tracks || {} };
+  if (playing) togglePlay();
+  time = 0;
+  selected = [];
+  selectedKeys = [];
+  history = [];
+  future = [];
+  gizmo.detach();
+  for (const m of meshes) m.material.emissive.set(0);
+  syncAll();
+  markSaved();
 }
 
 async function loadAnims() {
@@ -677,14 +551,9 @@ async function loadAnims() {
 
 async function openAnim(name) {
   if (!name) return;
+  if (!leaveOk()) { $("animList").value = ""; return; }
   const data = await (await fetch("/api/anim?name=" + encodeURIComponent(name))).json();
-  anim = data;
-  if (!anim.tracks) anim.tracks = {};
-  time = 0;
-  selected = [];
-  gizmo.detach();
-  syncAll();
-  applyPose(time);
+  show(data);
   toast(`Opened ${name}.`);
 }
 
@@ -698,21 +567,18 @@ async function save() {
   const res = await r.json();
   if (!res.ok) {
     toast("Not saved: " + (res.error || res.log || "unknown"));
-    return;
+    return false;
   }
-  dirty = false;
-  toast("Saved. Regenerating the plot code…\n" + (res.log || ""));
+  markSaved();
+  toast("Saved.\n" + (res.log || ""));
   loadAnims();
+  return true;
 }
 
 $("btnSave").onclick = save;
 $("btnNew").onclick = () => {
-  anim = { name: "new", length: 20, step: 2, loop: 0, tracks: {} };
-  time = 0;
-  selected = [];
-  gizmo.detach();
-  syncAll();
-  applyPose(time);
+  if (!leaveOk()) return;
+  show({});
   toast("New animation. Name it and save.");
 };
 $("btnDelete").onclick = async () => {
@@ -722,17 +588,15 @@ $("btnDelete").onclick = async () => {
   const res = await r.json();
   if (res.ok) {
     toast("Deleted.");
-    $("btnNew").onclick();
+    show({});
     loadAnims();
   } else {
-    toast("Not deleted: " + (res.error || "unknown"));
+    toast("Not deleted: " + (res.error || res.log || "unknown"));
   }
 };
 $("btnSend").onclick = async () => {
-  toast("Sending to the plot…", 15000);
-  const r = await fetch("/api/send", { method: "POST" });
-  const res = await r.json();
-  toast(res.ok ? "Sent to the plot.\n" + (res.log || "") : "Send failed: " + (res.log || res.error || "unknown"), 10000);
+  if (dirty && !await save()) return;
+  await game(toast, { do: "send" }, "Sending to the plot…");
 };
 $("animList").onchange = () => openAnim($("animList").value);
 
@@ -746,7 +610,7 @@ window.addEventListener("keydown", e => {
     else if (e.key === "c") {
       e.preventDefault();
       if (selected.length) {
-        window.__copy = JSON.stringify(selected.map(id => ({ id, keys: anim.tracks[id] })));
+        window.__copy = JSON.stringify(selected.map(id => ({ id, keys: anim.tracks[id] || [] })));
         toast("Copied " + selected.join(", "));
       }
     } else if (e.key === "v") {
@@ -754,30 +618,29 @@ window.addEventListener("keydown", e => {
       if (window.__copy && selected.length) {
         pushHistory();
         const data = JSON.parse(window.__copy);
-        for (const d of data) {
-          if (selected.includes(d.id)) {
-            anim.tracks[d.id] = d.keys.map(k => ({ ...k }));
-          }
+        // one part's keys go onto every selected part; several go back onto their own
+        for (const id of selected) {
+          const d = data.length === 1 ? data[0] : data.find(d => d.id === id);
+          if (d) anim.tracks[id] = structuredClone(d.keys);
         }
-        drawTimeline();
-        markDirty();
+        changed();
         toast("Pasted.");
       }
     }
     return;
   }
   if (e.key === " ") { e.preventDefault(); $("btnPlay").click(); }
-  else if (e.key === "ArrowLeft") { time = Math.max(0, time - 1); applyPose(time); drawTimeline(); updateSide(); }
-  else if (e.key === "ArrowRight") { time = Math.min(anim.length, time + 1); applyPose(time); drawTimeline(); updateSide(); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); if (playing) togglePlay(); setTime(time - 1); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); if (playing) togglePlay(); setTime(time + 1); }
   else if (e.key === "Home") { $("btnStop").click(); }
-  else if (e.key === "r" || e.key === "R") { setMode("rot"); }
-  else if (e.key === "t" || e.key === "T") { setMode("move"); }
+  else if (e.key === "r" || e.key === "R") { setMode("rotate"); }
+  else if (e.key === "t" || e.key === "T") { setMode("translate"); }
   else if (e.key === "g" || e.key === "G") { $("space").click(); }
   else if (e.key === "Delete" || e.key === "Backspace") { $("btnDelKey").click(); }
   else if (e.key === "a" || e.key === "A") { $("btnKeyAll").click(); }
 });
 
-window.addEventListener("resize", () => drawTimeline());
+new ResizeObserver(drawTimeline).observe(timeEl);
+fitView(view, renderer, camera);
 loadAnims();
 syncAll();
-applyPose(0);

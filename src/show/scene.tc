@@ -1,0 +1,199 @@
+// The scene of a show: tc-builder build strings, placed at the stage.
+//
+// The strings are the dungeon quest / tc-builder build format: gzipped base64
+// JSON with BlockCache, Origin, Size and either
+//   "Boxes"   [[cacheIndex, x1, y1, z1, x2, y2, z2], ...], offsets from Origin,
+//             one Set Region each, in order; cells no box covers stay as they are
+//   "Blocks"  runs of blocks, x fastest, then y, then z, filling the whole box
+// and Origin counts from the stage. (The same loader as tc-builder's
+// src/generated/mcbuilds/loader.tc, which can also take a build away again.)
+//
+// The strings of the scene that stands are kept on the plot, so the next
+// scene can clear exactly the blocks this one placed, even after its show was
+// changed or deleted.
+
+declare saved "showScene": list[str];       // build strings of the scene that stands
+declare saved "showSceneAt": loc;           // where it was placed
+declare saved "showSceneKey": str;          // which one it is (a checksum)
+declare global "showFills": num;
+
+/** Make room for the scene with this key: take away the one that stands,
+    unless it is the same scene in the same place. */
+function showSceneBegin(id: num, key: str) {
+    if (global "showId" != id) {
+        return;
+    }
+    line stage = showStage();
+    if (var.isType(saved "showScene", type="List")) {
+        line at: loc = saved "showSceneAt";
+        if (saved "showSceneKey" != key || at.x != stage.x || at.y != stage.y || at.z != stage.z) {
+            line old: list[str] = saved "showScene" as list[str];
+            showSceneFeed(id, old, at, 1);
+            if (global "showId" != id) {
+                return;     // not all gone yet: the next show clears it again
+            }
+        }
+    }
+    saved "showScene" = [];
+    saved "showSceneAt" = stage;
+    saved "showSceneKey" = key;
+}
+
+/** Place some of the scene's build strings. */
+function showSceneAdd(id: num, builds: list[str]) {
+    if (global "showId" != id) {
+        return;
+    }
+    saved "showScene".appendList(builds);
+    showSceneFeed(id, builds, showStage(), 0);
+}
+
+/** Say that the scene is all there: @scene <name> is done. */
+function showScenePlaced(id: num, name: str) {
+    if (global "showId" == id) {
+        default.sendMessage(s"<green>scene placed</green> <gray>%var(name)</gray>");
+    }
+}
+
+/** Take the scene that stands away. */
+process sceneClear() {
+    line id = showBegin("", 0);
+    showSceneBegin(id, "");
+    if (global "showId" == id) {
+        default.sendMessage(s"<green>scene cleared</green>");
+    }
+}
+
+/** Body of @scene <name> | clear | list: put a scene on the stage without a
+    show, or take it away. */
+function sceneCommand() {
+    if (!default.hasPlotPermission(permission="Developer or builder")) {
+        default.sendMessage(s"<red>only builders and developers can place scenes</red>");
+        return;
+    }
+    line args: list = event.commandArguments;
+    line sub: str = "";
+    if (args.len() > 0) {
+        sub = (args[args.len()] as str).setCase(case="lowercase");
+    }
+    if (sub == "clear") {
+        start sceneClear();
+        return;
+    }
+    line joined: str = "";
+    for (line n of sceneNames()) {
+        if ((n as str) == sub) {
+            sceneRun(sub);
+            return;
+        }
+        if (joined != "") {
+            joined = joined + ", ";
+        }
+        joined = joined + (n as str);
+    }
+    default.sendMessage(s"<aqua>scenes:</aqua> <gray>%var(joined)</gray>");
+}
+
+/** Place build strings with their 0, 0, 0 at `at`, or with `clear` 1 put air
+    where they placed blocks. Waits a tick every few hundred fills, so big
+    scenes don't stall the plot. */
+function showSceneFeed(id: num, builds: list[str], at: loc, clear: num) {
+    for (line data of builds) {
+        line bytes: list[num] = str.toBytes(data, charset="ASCII");
+        line gzipped: list[num] = str.base64Decode(bytes);
+        line inflated: list[num] = str.gzipDecompress(gzipped);
+        line jsonText: str = str.fromBytes(inflated, charset="UTF-8");
+        line build: dict = var.fromJSON(jsonText) as dict;
+        line o: list = build["Origin"] as list;
+        line corner: loc = loc(at.x + (o[1] as num), at.y + (o[2] as num), at.z + (o[3] as num));
+        if (jsonText.contains("\"Boxes\":")) {
+            showSceneBoxes(build, corner, clear);
+        } else {
+            showSceneRuns(build, corner, clear);
+        }
+        if (global "showFills" >= 300) {
+            global "showFills" = 0;
+            wait(1);
+            if (global "showId" != id) {
+                return;
+            }
+        }
+    }
+}
+
+function showSceneBoxes(build: dict, c: loc, clear: num) {
+    line cache: list = build["BlockCache"] as list;
+    line boxes: list = build["Boxes"] as list;
+    for (line entry of boxes) {
+        line b: list[num] = entry as list[num];
+        showSceneFill(cache[b[1] as num] as str, loc(c.x + (b[2] as num), c.y + (b[3] as num), c.z + (b[4] as num)), loc(c.x + (b[5] as num), c.y + (b[6] as num), c.z + (b[7] as num)), clear);
+    }
+}
+
+/** Runs of blocks, in as few boxes as possible. */
+function showSceneRuns(build: dict, c: loc, clear: num) {
+    line cache: list = build["BlockCache"] as list;
+    line size: list = build["Size"] as list;
+    line sx = size[1] as num;
+    line sy = size[2] as num;
+    line sz = size[3] as num;
+    if (clear == 1) {
+        showSceneFill("air", c, loc(c.x + sx - 1, c.y + sy - 1, c.z + sz - 1), 1);
+        return;
+    }
+    line x: num = 0;
+    line y: num = 0;
+    line z: num = 0;
+    for (line token of (build["Blocks"] as list)) {
+        line count: num = 1;
+        line blockIndex: num = 0;
+        if (var.toJSON(token as list).contains("[")) {
+            count = (token as list)[1] as num;
+            blockIndex = (token as list)[2] as num;
+        } else {
+            blockIndex = token as num;
+        }
+        line entry = cache[blockIndex] as str;
+        while (count > 0) {
+            if (x == 0 && y == 0 && count >= sx * sy) {
+                line k = num.min(num.floor(count / (sx * sy)), sz - z);
+                showSceneFill(entry, loc(c.x, c.y, c.z + z), loc(c.x + sx - 1, c.y + sy - 1, c.z + z + k - 1), 0);
+                count -= k * sx * sy;
+                z += k;
+            } else if (x == 0 && count >= sx) {
+                line r = num.min(num.floor(count / sx), sy - y);
+                showSceneFill(entry, loc(c.x, c.y + y, c.z + z), loc(c.x + sx - 1, c.y + y + r - 1, c.z + z), 0);
+                count -= r * sx;
+                y += r;
+            } else {
+                line n = num.min(count, sx - x);
+                showSceneFill(entry, loc(c.x + x, c.y + y, c.z + z), loc(c.x + x + n - 1, c.y + y, c.z + z), 0);
+                count -= n;
+                x += n;
+            }
+            if (x == sx) { x = 0; y += 1; }
+            if (y == sy) { y = 0; z += 1; }
+        }
+    }
+}
+
+/** Fill a box with one BlockCache entry ("name" or "name|tag=value,..."), or
+    with air. */
+function showSceneFill(entry: str, c1: loc, c2: loc, clear: num) {
+    global "showFills" += 1;
+    if (clear == 1) {
+        game.setRegion("air" as item, c1, c2);
+        return;
+    }
+    if (entry.contains("|")) {
+        line parts: list[str] = entry.split("|") as list[str];
+        line tags = parts[2] as str;
+        if (tags != "0") {
+            game.setRegion((parts[1] as str) as item, c1, c2, tags);
+            return;
+        }
+        game.setRegion((parts[1] as str) as item, c1, c2);
+        return;
+    }
+    game.setRegion(entry as item, c1, c2);
+}

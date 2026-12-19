@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "run": [
+        {
+            "name": "Terracotta",
+            "type": "terracotta",
+            "request": "launch",
+            "arguments": {
+                "folder": "${workspaceFolder}",
+                // codeline length limit: Basic=50, Large=100, Massive/Mega/World=300
+                "plotSize": 300,
+                // The plot's id. This guard prevents accidentally
+                // compiling (and overwriting) code on the wrong plot.
+                "plotIds": [35000130],
+                "exportMode": "sendToCodeClient",
+                "autoSwitchToDev": true,
+                "alwaysReplace": []
+            }
+        }
+    ]
+}

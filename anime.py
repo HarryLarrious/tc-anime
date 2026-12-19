@@ -22,19 +22,20 @@ action string per part, exactly what the rig's item displays take:
 
     "k,tx,ty,tz,ax,ay,az,angle;k,..."
 
-A *show* plays characters (with optional skins) against a scene made of
-tc-builder build strings, with per-shot cameras, subtitle/action events and
-sound cues:
+A *show* plays characters (with skins) against a scene made of tc-builder
+build strings, with camera shots, subtitles and sound cues:
 
-    {"name": "ep1", "scene": {...tc-builder plot...}, "fps": 20,
+    {"name": "ep1", "length": 200, "scene": {...compile_build file...},
      "characters": [{"name": "hero", "pos": [0,0,0], "yaw": 180, "anim": "wave", "at": 0, "skin": "Steve"}],
      "shots":      [{"t": 0, "eye": [4,3,8], "look": [0,1.6,0], "ease": "Sine", "dir": "InOut"}],
-     "events":     [{"t": 30, "say": "Well met.", "at": [0,2.2,0], "speak": "hero"}]}
+     "events":     [{"t": 30, "say": "Well met.", "speak": "hero", "at": null, "sound": "Pling"}]}
 
 Baking and emitting are shared with the animation editor and the show
 player (tools/). Run `python3 anime.py sample <anim.json>` to bake and
 print a sample.
 """
+import base64
+import gzip
 import json
 import math
 import pathlib
@@ -158,7 +159,7 @@ def _bounce_out(t):
 
 def ease(style, direction, t):
     f = EASE_IN.get(style, EASE_IN["Linear"])
-    if style in ("Linear", "Constant") or direction == "In":
+    if style in ("Linear", "Constant") or direction == "In":   # (Constant: hold, then cut)
         return f(t)
     if direction == "Out":
         return 1 - f(1 - t)
@@ -252,7 +253,7 @@ def bake(anim, step=None):
     return {"step": step, "frames": frames}
 
 
-def display_frame_strings(baked, yaw=0.0, ride_height=0.0, parts=None):
+def display_frame_strings(baked, yaw=0.0, ride_height=0.0, parts=None, loop=False):
     """The baked frames as dungeon_quest rig frame strings: per frame a list
     of "k,tx,ty,tz,ax,ay,az,angle" (one per part). The bake is already in
     the rig's space (feet at 0), so this only turns the whole rig about +y
@@ -262,14 +263,17 @@ def display_frame_strings(baked, yaw=0.0, ride_height=0.0, parts=None):
     ids (an override clip drives only the parts it lists, the way
     animations/sets works); the sword (part 6) follows the right arm unless
     its own track keeps it. Frames only carry the parts that changed since
-    the previous one, the way the game's clips do."""
+    the previous one, the way the game's clips do; with `loop` the second
+    frame carries them all, as it also follows the last one."""
     out = []
     yq = q_yaw(yaw) if yaw else None
     ids = PART_IDS + ["sword"]
     only = {ids.index(p) for p in parts} if parts else None
     last = [None] * 7
-    for frame in baked["frames"]:
+    for n, frame in enumerate(baked["frames"]):
         kept = []
+        if loop and n == 1:
+            last = [None] * 7
         for k, v in enumerate(frame):
             if only is not None and k not in only:
                 continue
@@ -299,30 +303,31 @@ def fmt(x, places=4):
 
 
 # --------------------------------------------------------------- shows ----
-def load_scene(scene_path):
-    """A tc-builder compile_build output: {"builds": [...]} or a bare list."""
-    data = json.loads(pathlib.Path(scene_path).read_text())
-    if isinstance(data, dict):
-        builds = data.get("builds") or data.get("boxes") or data.get("runs")
-        if builds is None:
-            raise ValueError("scene file has no build list")
-    else:
-        builds = data
-    return builds
+TEMPLATE_BYTES = 30_000     # strings per generated function: DiamondFire refuses bigger templates
 
 
-def show_length(show):
-    """Length in ticks of a show (its events and shots included)."""
-    end = 0
-    for c in show.get("characters", []):
-        if "anim" in c and c["anim"] in SHOW_ANIMS:
-            pass  # the anim file gives the length; resolved by the caller
-        end = max(end, c.get("at", 0) + c.get("dur", 0))
-    for e in show.get("events", []):
-        end = max(end, e["t"])
-    for s in show.get("shots", []):
-        end = max(end, s["t"])
-    return int(show.get("length", end))
+def chunk(strings):
+    """Split strings into lists that each fit one code template."""
+    groups = []
+    for s in strings:
+        if not groups or len(groups[-1]) >= 100 or sum(map(len, groups[-1])) + len(s) > TEMPLATE_BYTES:
+            groups.append([])
+        groups[-1].append(s)
+    return groups
+
+
+def scene_strings(data):
+    """The build strings of a scene: a tc-builder compile_build file
+    ({"strings": [...], "min", "size"}) or a bare list of strings."""
+    strings = data.get("strings") if isinstance(data, dict) else data
+    if not isinstance(strings, list) or not all(isinstance(s, str) for s in strings):
+        raise ValueError("the scene has no list of build strings")
+    return strings
+
+
+def unpack_build(s):
+    """One build string -> {"BlockCache", "Origin", "Size", "Boxes" | "Blocks"}."""
+    return json.loads(gzip.decompress(base64.b64decode(s, validate=True)))
 
 
 def sample_camera(shots, t):
@@ -354,7 +359,7 @@ def main():
     baked = bake(anim)
     print(f"{anim.get('name', '?')}: step {baked['step']}, {len(baked['frames'])} frames")
     for i, frame in enumerate(baked["frames"][:6]):
-        pos, axis, angle = frame[2]
+        pos, angle = frame[2][0:3], frame[2][6]
         print(f"  f{i} (t={i * baked['step']}): rightArm "
               f"pos=({pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f}) angle={angle:.1f}")
 

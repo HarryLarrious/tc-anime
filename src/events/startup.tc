@@ -1,14 +1,11 @@
-// Runs once when the game starts: the player rig's resource pack (the
-// dq:rig_head / dq:rig_limb models and the entity shader that maps skin
-// parts onto the rig's cubes, resourcepack/). Built with tools/build_pack.py.
-
-gameevent startup {
-    global "packUrl" = "https://raw.githubusercontent.com/HarryLarrious/tc-anime/pack-dist/resourcepack.zip";
-}
+// The player rig's resource pack (resourcepack/): the dq:rig_head and
+// dq:rig_limb models and the entity shader that maps skin parts onto the
+// rig's cubes. Built with tools/build_pack.py, served by the pack-dist branch.
 
 playerevent join {
-    // the pack has to go out on join, not startup: the game only starts
-    // again once the plot empties, so a new URL set there would wait until
-    // then (same as tc-dungeon_quest's startup.tc)
+    // set here, not in a startup event: the game only starts again once the
+    // plot empties, so a new URL set there would wait until then
+    global "packUrl" = "https://raw.githubusercontent.com/HarryLarrious/tc-anime/pack-dist/resourcepack.zip";
     default.sendResourcePack(global "packUrl" as str);
+    showJoin();
 }
